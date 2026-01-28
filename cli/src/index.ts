@@ -326,6 +326,17 @@ import { runOpenCode } from '@/opencode/runOpenCode'
       process.exit(1)
     }
     return;
+  } else if (subcommand === 'opencode') {
+    try {
+      await runOpenCode();
+    } catch (error) {
+      console.error(chalk.red('Error:'), error instanceof Error ? error.message : 'Unknown error')
+      if (process.env.DEBUG) {
+        console.error(error)
+      }
+      process.exit(1)
+    }
+    return;
   } else if (subcommand === 'logout') {
     // Keep for backward compatibility - redirect to auth logout
     console.log(chalk.yellow('Note: "happy logout" is deprecated. Use "happy auth logout" instead.\n'));

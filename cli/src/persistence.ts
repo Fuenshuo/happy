@@ -107,8 +107,8 @@ export const AIBackendProfileSchema = z.object({
 export type AIBackendProfile = z.infer<typeof AIBackendProfileSchema>;
 
 // Helper functions matching the happy app exactly
-export function validateProfileForAgent(profile: AIBackendProfile, agent: 'claude' | 'codex' | 'gemini'): boolean {
-  return profile.compatibility[agent];
+export function validateProfileForAgent(profile: AIBackendProfile, agent: 'claude' | 'codex' | 'gemini' | 'opencode'): boolean {
+  return agent === 'opencode' ? profile.compatibility.claude : profile.compatibility[agent];
 }
 
 export function getProfileEnvironmentVariables(profile: AIBackendProfile): Record<string, string> {

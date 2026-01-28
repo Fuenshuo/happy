@@ -142,6 +142,19 @@ export class ApiSessionClient extends EventEmitter {
                         } else {
                             this.pendingMessages.push(userResult.data);
                         }
+
+                        // Acknowledge message receipt back to mobile app
+                        if (body.localId) {
+                            this.socket.emitWithAck('update-state', {
+                                sid: this.sessionId,
+                                messageAck: {
+                                    localId: body.localId,
+                                    timestamp: Date.now()
+                                },
+                                expectedVersion: this.agentStateVersion
+                            });
+                            logger.debug(`[SOCKET] Sent message acknowledgment for localId: ${body.localId}`);
+                        }
                     } else {
                         // If not a user message, it might be a permission response or other message type
                         this.emit('message', body);

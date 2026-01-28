@@ -158,7 +158,8 @@ export class MessageAdapter {
   ): NormalizedMobilePayload {
     return {
       ...base,
-      text: msg.textDelta ?? msg.fullText,
+      type: 'message',
+      text: msg.textDelta ?? msg.fullText ?? '',
     };
   }
 

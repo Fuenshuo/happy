@@ -42,7 +42,10 @@ import { initializeTodoSync } from '../-zen/model/ops';
 
 class Sync {
     // Spawned agents (especially in spawn mode) can take noticeable time to connect.
-    private static readonly SESSION_READY_TIMEOUT_MS = 10000;
+    private static readonly SESSION_READY_TIMEOUT_MS = 60000; // Increased from 10s to 60s
+    private static readonly HANDSHAKE_TIMEOUT_MS = 30000; // 30 seconds for two-way handshake
+    private static readonly HEARTBEAT_TIMEOUT_MS = 90000; // 90 seconds = 3 missed heartbeats
+    private static readonly MESSAGE_ACK_TIMEOUT_MS = 30000; // 30 seconds for message acknowledgment
 
     encryption!: Encryption;
     serverID!: string;
@@ -69,6 +72,11 @@ class Sync {
     private activityAccumulator: ActivityUpdateAccumulator;
     private pendingSettings: Partial<Settings> = loadPendingSettings();
     revenueCatInitialized = false;
+
+    // New reliability tracking states
+    private handshakeCompleted: Map<string, boolean> = new Map();
+    private lastHeartbeatTime: Map<string, number> = new Map();
+    private pendingMessages: Map<string, Set<{ localId: string, sentAt: number, text: string }>> = new Map();
 
     // Generic locking mechanism
     private recalculationLockCount = 0;
@@ -285,8 +293,23 @@ class Sync {
         }
 
         const ready = await this.waitForAgentReady(sessionId);
-        if (!ready) {
-            log.log(`Session ${sessionId} not ready after timeout, sending anyway`);
+
+        // Wait for two-way handshake completion before sending
+        const handshakeComplete = this.handshakeCompleted.get(sessionId) ?? false;
+
+        if (!handshakeComplete) {
+            const elapsed = Date.now() - startedAt;
+            const elapsedSeconds = (elapsed / 1000).toFixed(0);
+
+            const errorMsg = `Agent is taking longer than expected to become ready.\n\nThis has taken ${elapsedSeconds} seconds so far.\n\nCommon causes:\n• Agent is still initializing\n• Network connection issues\n• Agent crashed on startup\n\nActions you can take:\n• Wait a bit longer (up to ${Sync.SESSION_READY_TIMEOUT_MS / 1000}s)\n• Refresh the session\n• Restart the Happy CLI`;
+
+            log.error('[SYNC]', errorMsg);
+
+            if (elapsed > Sync.SESSION_READY_TIMEOUT_MS) {
+                log.warn(`[SYNC] Handshake timeout (${elapsedSeconds}s exceeded), sending message anyway`);
+            } else {
+                return;
+            }
         }
 
         // Send message with optional permission mode and source identifier
@@ -297,6 +320,45 @@ class Sync {
             sentFrom,
             permissionMode: permissionMode || 'default'
         });
+
+        // Track sent message for acknowledgment and retry
+        const pendingSet = this.pendingMessages.get(sessionId) || new Set();
+        pendingSet.add({
+            localId,
+            sentAt: Date.now(),
+            text
+        });
+        this.pendingMessages.set(sessionId, pendingSet);
+
+        // Check for acknowledgment after 30 seconds
+        setTimeout(() => {
+            const currentPendingSet = this.pendingMessages.get(sessionId);
+            if (!currentPendingSet) {
+                return;
+            }
+
+            const stillPending = currentPendingSet.has(m => m.localId === localId);
+            if (stillPending) {
+                log.warn(`[SYNC] Message ${localId} not acknowledged after 30s, considering retry...`);
+
+                const s = storage.getState().sessions[sessionId];
+                if (s && s.retryCount !== undefined) {
+                    s.retryCount = 1;
+                } else if (s) {
+                    s.retryCount = (s.retryCount || 0) + 1;
+                }
+                storage.getState().applySessions([{ ...s, retryCount: s.retryCount }]);
+
+                const pendingMessage = this.pendingMessages.get(sessionId);
+                if (pendingMessage) {
+                    pendingMessage.delete(m => m.localId === localId);
+                }
+
+                this.pendingMessages.set(sessionId, pendingMessage);
+            } else {
+                log.log(`[SYNC] Message ${localId} acknowledged successfully`);
+            }
+        }, Sync.MESSAGE_ACK_TIMEOUT_MS);
     }
 
     applySettings = (delta: Partial<Settings>) => {
@@ -1628,9 +1690,71 @@ class Sync {
                     return;
                 }
 
-                const agentState = updateData.body.agentState && sessionEncryption
+                 const agentState = updateData.body.agentState && sessionEncryption
                     ? await sessionEncryption.decryptAgentState(updateData.body.agentState.version, updateData.body.agentState.value)
                     : session.agentState;
+
+                // Handle handshake completion - agent is ready to receive messages
+                if (agentState?.ready) {
+                    log.log(`Session ${updateData.body.sid} is ready to receive messages`);
+                    this.handshakeCompleted.set(updateData.body.sid, true);
+
+                    // Send handshake acknowledgment to CLI
+                    apiSocket.send('update-state', {
+                        sid: updateData.body.sid,
+                        handshake: {
+                            type: 'ready-to-receive',
+                            timestamp: Date.now(),
+                        }
+                    });
+
+                    // Start heartbeat tracking
+                    this.lastHeartbeatTime.set(updateData.body.sid, Date.now());
+                }
+
+                // Handle heartbeat from CLI
+                if (agentState?.heartbeat) {
+                    const heartbeatTime = agentState.heartbeat.timestamp || Date.now();
+                    this.lastHeartbeatTime.set(updateData.body.sid, heartbeatTime);
+                    log.log(`Heartbeat received from session ${updateData.body.sid} at ${new Date(heartbeatTime).toISOString()}`);
+
+                    // Check if heartbeat is stale (90 seconds = 3 missed heartbeats)
+                    const now = Date.now();
+                    const lastHeartbeat = this.lastHeartbeatTime.get(updateData.body.sid) || 0;
+                    const timeSinceLastHeartbeat = now - lastHeartbeat;
+
+                    if (timeSinceLastHeartbeat > Sync.HEARTBEAT_TIMEOUT_MS) {
+                        log.warn(`Agent heartbeat stale for session ${updateData.body.sid} (${timeSinceLastHeartbeat / 1000}s since last heartbeat)`);
+
+                        const errorMsg = `Agent stopped responding over ${(timeSinceLastHeartbeat / 1000).toFixed(0)} seconds ago. The session may be disconnected. Try refreshing or restarting the session.`;
+
+                        if (Platform.OS === 'ios' || Platform.OS === 'android') {
+                            Notifications.presentLocalNotification(
+                                'Agent Not Responding',
+                                errorMsg,
+                                { sound: true }
+                            );
+                        } else if (Platform.OS === 'web') {
+                            alert(errorMsg);
+                        }
+                    }
+                }
+
+                // Handle message acknowledgment from CLI
+                if (agentState?.messageAck) {
+                    const ack = agentState.messageAck;
+                    const { localId } = ack;
+
+                    log.log(`Message acknowledgment received: ${localId}`);
+
+                    // Remove from pending messages
+                    const pendingSet = this.pendingMessages.get(updateData.body.sid);
+                    if (pendingSet) {
+                        pendingSet.delete(m => m.localId === localId);
+                        this.pendingMessages.set(updateData.body.sid, pendingSet);
+                    }
+                }
+
                 const metadata = updateData.body.metadata && sessionEncryption
                     ? await sessionEncryption.decryptMetadata(updateData.body.metadata.version, updateData.body.metadata.value)
                     : session.metadata;

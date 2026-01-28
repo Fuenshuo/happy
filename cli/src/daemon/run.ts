@@ -36,7 +36,7 @@ export const initialMachineMetadata: MachineMetadata = {
 // Get environment variables for a profile, filtered for agent compatibility
 async function getProfileEnvironmentVariablesForAgent(
   profileId: string,
-  agentType: 'claude' | 'codex' | 'gemini'
+  agentType: 'claude' | 'codex' | 'gemini' | 'opencode'
 ): Promise<Record<string, string>> {
   try {
     const settings = await readSettings();
@@ -272,23 +272,23 @@ export async function startDaemon(): Promise<void> {
         // Layer 2 (middle): Profile environment variables - GUI profile OR CLI local profile
         // Layer 3 (top): Auth tokens again to ensure they're never overridden
 
-        // Layer 1: Resolve authentication token if provided
-        const authEnv: Record<string, string> = {};
-        if (options.token) {
-          if (options.agent === 'codex') {
+            // Layer 1: Resolve authentication token if provided
+            const authEnv: Record<string, string> = {};
+            if (options.token) {
+                if (options.agent === 'codex') {
 
-            // Create a temporary directory for Codex
-            const codexHomeDir = tmp.dirSync();
+                    // Create a temporary directory for Codex
+                    const codexHomeDir = tmp.dirSync();
 
-            // Write the token to the temporary directory
-            fs.writeFile(join(codexHomeDir.name, 'auth.json'), options.token);
+                    // Write token to temporary directory
+                    fs.writeFile(join(codexHomeDir.name, 'auth.json'), options.token);
 
-            // Set the environment variable for Codex
-            authEnv.CODEX_HOME = codexHomeDir.name;
-          } else { // Assuming claude
-            authEnv.CLAUDE_CODE_OAUTH_TOKEN = options.token;
-          }
-        }
+                    // Set environment variable for Codex
+                    authEnv.CODEX_HOME = codexHomeDir.name;
+                } else if (options.agent === 'claude' || options.agent === 'opencode') { // claude routes to opencode, opencode uses same auth
+                    authEnv.CLAUDE_CODE_OAUTH_TOKEN = options.token;
+                }
+            }
 
         // Layer 2: Profile environment variables
         // Priority: GUI-provided profile > CLI local active profile > none
@@ -386,8 +386,8 @@ export async function startDaemon(): Promise<void> {
 
           // Construct command for the CLI
           const cliPath = join(projectPath(), 'dist', 'index.mjs');
-          // Determine agent command - support claude, codex, and gemini
-          const agent = options.agent === 'gemini' ? 'gemini' : (options.agent === 'codex' ? 'codex' : 'claude');
+          // Determine agent command - claude routes to opencode, plus codex and gemini
+          const agent = options.agent === 'gemini' ? 'gemini' : (options.agent === 'codex' ? 'codex' : 'opencode');
           const fullCommand = `node --no-warnings --no-deprecation ${cliPath} ${agent} --happy-starting-mode remote --started-by daemon`;
 
           // Spawn in tmux with environment variables
@@ -470,18 +470,21 @@ export async function startDaemon(): Promise<void> {
         if (!useTmux) {
           logger.debug(`[DAEMON RUN] Using regular process spawning`);
 
-          // Construct arguments for the CLI - support claude, codex, and gemini
+          // Construct arguments for CLI - claude routes to opencode, plus codex and gemini
           let agentCommand: string;
           switch (options.agent) {
             case 'claude':
             case undefined:
-              agentCommand = 'claude';
+              agentCommand = 'opencode';
               break;
             case 'codex':
               agentCommand = 'codex';
               break;
             case 'gemini':
               agentCommand = 'gemini';
+              break;
+            case 'opencode':
+              agentCommand = 'opencode';
               break;
             default:
               return {
